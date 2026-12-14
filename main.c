@@ -1,136 +1,211 @@
 #include <stdint.h>
 #include <stm32f10x.h>
 
-/* Подключение дисплея SSD1306 (4-wire SPI):
-   PA5 - CLK (SPI1_SCK)   PA7 - DIN (SPI1_MOSI)
-   PA2 - /RES             PA1 - DC      PA4 - /CS            */
-#define CS_LOW()    (GPIOA->BSRR = GPIO_BSRR_BR4)
-#define CS_HIGH()   (GPIOA->BSRR = GPIO_BSRR_BS4)
-#define DC_LOW()    (GPIOA->BSRR = GPIO_BSRR_BR1)
-#define DC_HIGH()   (GPIOA->BSRR = GPIO_BSRR_BS1)
-#define RES_LOW()   (GPIOA->BSRR = GPIO_BSRR_BR2)
-#define RES_HIGH()  (GPIOA->BSRR = GPIO_BSRR_BS2)
+#define UART_BAUD 9600UL
 
-#define DISP_WIDTH  128U
-#define DISP_PAGES  8U      /* 64 пикселя / 8 */
-#define CELL_SIZE   8U      /* клетка 8x8 пикселей -> доска 64x64 */
-#define BOARD_X0    ((DISP_WIDTH - 8U * CELL_SIZE) / 2U)  /* по центру */
+/* ================= Библиотека UART ================= */
 
-void delay(uint32_t ticks) {
-	for (uint32_t i = 0; i < ticks; i++) {
-		__NOP();
+static uint32_t get_pclk2(void) {
+	uint32_t sysclk;
+	uint32_t cfgr = RCC->CFGR;
+
+	switch ((cfgr >> 2) & 3U) {
+	case 0:
+	case 1:  sysclk = 8000000U; break;
+	default: {
+		uint32_t mul = ((cfgr >> 18) & 0xFU) + 2U;
+		if (mul > 16U) mul = 16U;
+		uint32_t src;
+		if (cfgr & RCC_CFGR_PLLSRC) {
+			src = (cfgr & RCC_CFGR_PLLXTPRE) ? 4000000U : 8000000U;
+		} else {
+			src = 4000000U;
+		}
+		sysclk = src * mul;
+		break;
+	}
+	}
+
+	uint32_t hpre = (cfgr >> 4) & 0xFU;
+	static const uint8_t ahb_shift[8] = {1, 2, 3, 4, 6, 7, 8, 9};
+	uint32_t hclk = (hpre >= 8U) ? (sysclk >> ahb_shift[hpre - 8U]) : sysclk;
+
+	uint32_t ppre2 = (cfgr >> 11) & 7U;
+	return (ppre2 < 4U) ? hclk : (hclk >> (ppre2 - 3U));
+}
+
+void UART_Init(void) {
+	RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_AFIOEN | RCC_APB2ENR_USART1EN;
+
+	/* PA9: AF push-pull 50 МГц; PA10: вход с подтяжкой к питанию */
+	GPIOA->CRH &= ~((0xFU << 4) | (0xFU << 8));
+	GPIOA->CRH |=  ((0xBU << 4) | (0x8U << 8));
+	GPIOA->BSRR = GPIO_BSRR_BS10;
+
+	USART1->BRR = (uint16_t)((get_pclk2() + UART_BAUD / 2U) / UART_BAUD);
+	USART1->CR1 = USART_CR1_UE | USART_CR1_TE | USART_CR1_RE;
+}
+
+void UART_Write(uint8_t data) {
+	while (!(USART1->SR & USART_SR_TXE));
+	USART1->DR = data;
+}
+
+uint8_t UART_Read(void) {
+	while (!(USART1->SR & USART_SR_RXNE));
+	return (uint8_t)USART1->DR;
+}
+
+static void uart_puts(const char *s) {
+	while (*s) {
+		UART_Write((uint8_t)*s++);
 	}
 }
 
-/* ================= Библиотека SPI1 ================= */
+static void uart_put_int(int32_t value) {
+	char buf[12];
+	uint32_t pos = 0;
+	uint32_t mag;
 
-void SPI1_Init(void) {
-	RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_AFIOEN | RCC_APB2ENR_SPI1EN;
-
-	/* PA5 (SCK), PA7 (MOSI): альтернативная функция, push-pull, 50 МГц (CNF=10, MODE=11 -> 0xB)
-	   PA1 (DC), PA2 (RES), PA4 (CS): обычный выход push-pull, 50 МГц (CNF=00, MODE=11 -> 0x3) */
-	GPIOA->CRL &= ~((0xFU << 4) | (0xFU << 8) | (0xFU << 16) |
-	                (0xFU << 20) | (0xFU << 28));
-	GPIOA->CRL |=  ((0x3U << 4) | (0x3U << 8) | (0x3U << 16) |
-	                (0xBU << 20) | (0xBU << 28));
-
-	CS_HIGH();  
-
-	/* CPOL=1, CPHA=1, мастер, fPCLK/256, программный NSS.
-	   SSI=1 обязателен при SSM=1, иначе модуль уйдёт в режим ошибки (MODF)
-	   и сбросит MSTR. SPE включаем отдельно, после настройки. */
-	SPI1->CR1 = SPI_CR1_CPOL | SPI_CR1_CPHA | SPI_CR1_MSTR |
-	            SPI_CR1_BR | SPI_CR1_SSM | SPI_CR1_SSI;
-	SPI1->CR1 |= SPI_CR1_SPE;
+	if (value < 0) {
+		UART_Write('-');
+		mag = (uint32_t)(-(value + 1)) + 1U;
+	} else {
+		mag = (uint32_t)value;
+	}
+	do {
+		buf[pos++] = (char)('0' + (mag % 10U));
+		mag /= 10U;
+	} while (mag != 0U);
+	while (pos > 0U) {
+		UART_Write((uint8_t)buf[--pos]);
+	}
 }
 
-void SPI1_Write(uint8_t data) {
-	while (!(SPI1->SR & SPI_SR_TXE));
-	SPI1->DR = data;
-	while (SPI1->SR & SPI_SR_BSY);
+/* ================= Калькулятор (посимвольный) ================= */
+
+typedef enum { ERR_NONE = 0, ERR_SYNTAX, ERR_RANGE, ERR_DIV0 } err_t;
+
+static int64_t cur;        /* накапливаемая величина текущего операнда */
+static uint8_t digits;     /* сколько цифр уже введено в текущем операнде */
+static uint8_t sign_seen;  /* был ли знак перед операндом */
+static uint8_t neg;        /* знак отрицательный */
+static uint8_t in_b;       /* 0 - вводим первый операнд, 1 - второй */
+static int32_t opnd_a;
+static char    op;
+static err_t   err;
+
+static void calc_reset(void) {
+	cur = 0; digits = 0; sign_seen = 0; neg = 0;
+	in_b = 0; opnd_a = 0; op = 0; err = ERR_NONE;
 }
 
-uint8_t SPI1_Read(void) {
-	while (!(SPI1->SR & SPI_SR_TXE));
-	SPI1->DR = 0;                        
-	while (!(SPI1->SR & SPI_SR_RXNE));   
-	return (uint8_t)SPI1->DR;
+/* Закрывает текущий операнд, возвращает его значение */
+static int32_t take_operand(void) {
+	int64_t v = neg ? -cur : cur;
+	if (v > INT32_MAX || v < INT32_MIN) {
+		if (err == ERR_NONE) err = ERR_RANGE;
+		v = 0;
+	}
+	cur = 0; digits = 0; sign_seen = 0; neg = 0;
+	return (int32_t)v;
 }
 
-/* ================= Драйвер SSD1306 ================= */
+static void calc_finish(void) {
+	/* пустая строка (например, LF после CR) - ничего не делаем */
+	if (!in_b && digits == 0 && !sign_seen && err == ERR_NONE) {
+		return;
+	}
 
-void display_cmd(uint8_t cmd) {
-	CS_LOW();
-	DC_LOW();
-	delay(1000);
-	SPI1_Write(cmd);
-	CS_HIGH();
-}
+	uart_puts("\r\n");
 
-void display_data(uint8_t data) {
-	CS_LOW();
-	DC_HIGH();
-	delay(1000);
-	SPI1_Write(data);
-	CS_HIGH();
-}
+	if (err == ERR_NONE && (!in_b || digits == 0)) {
+		err = ERR_SYNTAX;
+	}
 
-void display_init(void) {
-	/* Аппаратный сброс */
-	RES_HIGH();
-	delay(100000);
-	RES_LOW();
-	delay(100000);
-	RES_HIGH();
-	delay(100000);
+	int32_t b = 0;
+	if (err == ERR_NONE) {
+		b = take_operand();
+	}
 
-	display_cmd(0xAE);                       /* Display OFF */
-	display_cmd(0xD5); display_cmd(0x80);    /* Clock divide / osc freq */
-	display_cmd(0xA8); display_cmd(0x3F);    /* Multiplex ratio: 64 строки */
-	display_cmd(0xD3); display_cmd(0x00);    /* Display offset = 0 */
-	display_cmd(0x40);                       /* Start line = 0 */
-	display_cmd(0x8D); display_cmd(0x14);    /* Charge pump ON */
-	display_cmd(0x20); display_cmd(0x00);    /* Горизонтальный режим адресации */
-	display_cmd(0xA1);                       /* Segment remap: SEG127 -> COL0 */
-	display_cmd(0xC8);                       /* COM scan direction: remapped */
-	display_cmd(0xDA); display_cmd(0x12);    /* COM pins config */
-	display_cmd(0x81); display_cmd(0xCF);    /* Контрастность */
-	display_cmd(0xD9); display_cmd(0xF1);    /* Pre-charge period */
-	display_cmd(0xDB); display_cmd(0x40);    /* VCOMH deselect level */
-	display_cmd(0xA4);                       /* Вывод из RAM */
-	display_cmd(0xA6);                       /* Normal (не инверсия) */
-	display_cmd(0xAE | 1);                   /* Display ON (0xAF) */
-}
-
-/* Шахматная доска 8x8 клеток по CELL_SIZE пикселей, по центру экрана.
-   В горизонтальном режиме одна страница = 8 пикселей по высоте,
-   поэтому одна строка клеток = одна страница. Байт 0xFF - 8 светлых
-   пикселей столбца, 0x00 - 8 тёмных. */
-void display_chessboard(void) {
-	/* Устанавливаем окно записи на весь экран */
-	display_cmd(0x21); display_cmd(0); display_cmd(DISP_WIDTH - 1U);  /* столбцы */
-	display_cmd(0x22); display_cmd(0); display_cmd(DISP_PAGES - 1U);  /* страницы */
-
-	for (uint32_t page = 0; page < DISP_PAGES; page++) {
-		for (uint32_t col = 0; col < DISP_WIDTH; col++) {
-			uint8_t value = 0x00;
-			if (col >= BOARD_X0 && col < BOARD_X0 + 8U * CELL_SIZE) {
-				uint32_t cell_x = (col - BOARD_X0) / CELL_SIZE;
-				uint32_t cell_y = page;   /* высота клетки = 1 страница */
-				if (((cell_x + cell_y) & 1U) == 0U) {
-					value = 0xFF;
-				}
-			}
-			display_data(value);
+	if (err == ERR_NONE) {
+		int64_t r = 0;
+		switch (op) {
+		case '+': r = (int64_t)opnd_a + b; break;
+		case '-': r = (int64_t)opnd_a - b; break;
+		case '*': r = (int64_t)opnd_a * b; break;
+		default:
+			if (b == 0)       err = ERR_DIV0;
+			else if (b == -1) r = -(int64_t)opnd_a;
+			else              r = opnd_a / b;
+			break;
+		}
+		if (err == ERR_NONE && (r > INT32_MAX || r < INT32_MIN)) {
+			err = ERR_RANGE;
+		}
+		if (err == ERR_NONE) {
+			uart_puts("= ");
+			uart_put_int((int32_t)r);
+			uart_puts("\r\n");
 		}
 	}
+
+	switch (err) {
+	case ERR_SYNTAX: uart_puts("Error: syntax\r\n");           break;
+	case ERR_RANGE:  uart_puts("Error: overflow\r\n");         break;
+	case ERR_DIV0:   uart_puts("Error: division by zero\r\n"); break;
+	default: break;
+	}
+
+	calc_reset();
+	uart_puts("> ");
 }
 
-int __attribute((noreturn)) main(void) {
-	SPI1_Init();
-	display_init();
-	display_chessboard();
+/* Обработка одного принятого символа */
+static void calc_feed(char c) {
+	if (c == '\r' || c == '\n' || c == '=') {
+		if (c == '=') UART_Write('=');
+		calc_finish();
+		return;
+	}
+	if (c == ' ' || c == '\t') {
+		return;
+	}
 
-	while (1) {
+	UART_Write((uint8_t)c);                       /* эхо */
+
+	if (c >= '0' && c <= '9') {
+		if (cur <= 2147483648LL) {
+			cur = cur * 10 + (c - '0');
+		}
+		digits++;
+		return;
+	}
+
+	if ((c == '+' || c == '-') && digits == 0 && !sign_seen) {
+		sign_seen = 1;                            /* знак числа */
+		neg = (c == '-');
+		return;
+	}
+
+	if ((c == '+' || c == '-' || c == '*' || c == '/') && !in_b && digits > 0) {
+		opnd_a = take_operand();                  /* бинарная операция */
+		op = c;
+		in_b = 1;
+		return;
+	}
+
+	if (err == ERR_NONE) {
+		err = ERR_SYNTAX;                         /* ждём Enter, затем ошибка */
+	}
+}
+
+int __attribute__((noreturn)) main(void) {
+	UART_Init();
+	calc_reset();
+	uart_puts("Calculator. Check how to use in comments or README.md\r\n> ");
+
+	for (;;) {
+		calc_feed((char)UART_Read());
 	}
 }
